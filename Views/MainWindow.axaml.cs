@@ -1,3 +1,4 @@
+using System.IO;
 using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Platform.Storage;
@@ -19,11 +20,17 @@ public partial class MainWindow : Window
     {
         if (DataContext is not MainWindowViewModel vm) return;
 
-        var folders = await StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        var options = new FolderPickerOpenOptions
         {
             Title = "选择下载目录",
             AllowMultiple = false,
-        });
+        };
+
+        var current = vm.DownloadDirectory.Trim();
+        if (current.Length > 0 && Directory.Exists(current))
+            options.SuggestedStartLocation = await StorageProvider.TryGetFolderFromPathAsync(current);
+
+        var folders = await StorageProvider.OpenFolderPickerAsync(options);
 
         if (folders.Count > 0)
             vm.DownloadDirectory = folders[0].Path.LocalPath;
