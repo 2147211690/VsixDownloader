@@ -13,7 +13,7 @@ namespace VsixDownloader.ViewModels;
 
 public sealed class MainWindowViewModel : ObservableObject
 {
-    // 版本很多时（例如 csharp 有 273 个版本），首屏只展示前几个，其余按需展开或搜索。
+    // 搜索结果只带最新版本；完整历史版本按需拉取，一次只多显示一页。
     private const int InitialVersionCount = 5;
     private const int VersionPageSize = 20;
 
@@ -21,6 +21,8 @@ public sealed class MainWindowViewModel : ObservableObject
     private readonly List<PackageVariant> _variants = [];
     private readonly List<string> _allVersions = [];
     private int _visibleVersionCount = InitialVersionCount;
+    private bool _allVersionsLoaded;
+    private bool _loadingAllVersions;
     private CancellationTokenSource? _cts;
     private CancellationTokenSource? _loadCts;
 
@@ -34,7 +36,7 @@ public sealed class MainWindowViewModel : ObservableObject
         CancelCommand = new RelayCommand(Cancel, () => IsBusy);
         OpenFolderCommand = new RelayCommand(OpenFolder);
         ClearDoneCommand = new RelayCommand(ClearDone, () => Queue.Any(q => q.IsDone));
-        LoadMoreVersionsCommand = new RelayCommand(LoadMoreVersions, () => HasMoreVersions);
+        LoadMoreVersionsCommand = new AsyncRelayCommand(LoadMoreVersionsAsync, () => !IsBusy && HasMoreVersions);
     }
 
     public ObservableCollection<ExtensionSummary> SearchResults { get; } = [];
@@ -74,7 +76,7 @@ public sealed class MainWindowViewModel : ObservableObject
         }
     }
 
-    /// <summary>版本号过滤关键字：只展示包含该文本的版本（在已加载的完整版本列表里本地筛选）。</summary>
+    /// <summary>版本号过滤关键字：只展示包含该文本的版本；输入时若还没拉过完整列表，会顺带拉取一次。</summary>
     private string _versionFilter = "";
     public string VersionFilter
     {
@@ -84,17 +86,22 @@ public sealed class MainWindowViewModel : ObservableObject
             if (!Set(ref _versionFilter, value)) return;
             _visibleVersionCount = InitialVersionCount;
             RefreshVersions();
+
+            if (!_allVersionsLoaded) _ = EnsureAllVersionsAsync();
         }
     }
 
-    /// <summary>形如 “5 / 273 个版本” 的提示，让用户知道还有多少版本没展开。</summary>
+    /// <summary>提示当前版本列表的来源：未加载完整列表时只显示最新版本。</summary>
     public string VersionsHint => _allVersions.Count == 0
         ? ""
         : VersionFilter.Trim().Length > 0
             ? $"匹配 {MatchedVersions().Count} / {_allVersions.Count}，显示 {Versions.Count}"
-            : $"{Versions.Count} / {_allVersions.Count} 个版本";
+            : _allVersionsLoaded
+                ? $"{Versions.Count} / {_allVersions.Count} 个版本"
+                : "仅最新版本";
 
-    public bool HasMoreVersions => Versions.Count < MatchedVersions().Count;
+    /// <summary>本地还有没展开的版本，或者完整版本列表还没拉取。</summary>
+    public bool HasMoreVersions => !_allVersionsLoaded || Versions.Count < MatchedVersions().Count;
 
     private string? _selectedPlatform;
     public string? SelectedPlatform
@@ -148,6 +155,7 @@ public sealed class MainWindowViewModel : ObservableObject
             AddCommand.RaiseCanExecuteChanged();
             StartCommand.RaiseCanExecuteChanged();
             CancelCommand.RaiseCanExecuteChanged();
+            LoadMoreVersionsCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -166,7 +174,7 @@ public sealed class MainWindowViewModel : ObservableObject
     public RelayCommand CancelCommand { get; }
     public RelayCommand OpenFolderCommand { get; }
     public RelayCommand ClearDoneCommand { get; }
-    public RelayCommand LoadMoreVersionsCommand { get; }
+    public AsyncRelayCommand LoadMoreVersionsCommand { get; }
 
     private async Task SearchAsync()
     {
@@ -203,6 +211,7 @@ public sealed class MainWindowViewModel : ObservableObject
 
         _variants.Clear();
         _allVersions.Clear();
+        _allVersionsLoaded = false;
         _visibleVersionCount = InitialVersionCount;
         _versionFilter = "";
         OnPropertyChanged(nameof(VersionFilter));
@@ -210,25 +219,47 @@ public sealed class MainWindowViewModel : ObservableObject
         Platforms.Clear();
         SelectedVersion = null;
         SelectedPlatform = null;
-        OnPropertyChanged(nameof(VersionsHint));
-        OnPropertyChanged(nameof(HasMoreVersions));
-        LoadMoreVersionsCommand.RaiseCanExecuteChanged();
-        OnPropertyChanged(nameof(SelectedVariant));
-        OnPropertyChanged(nameof(SelectionSummary));
-        AddCommand.RaiseCanExecuteChanged();
 
-        if (summary is null) return;
+        if (summary is null)
+        {
+            OnPropertyChanged(nameof(VersionsHint));
+            OnPropertyChanged(nameof(HasMoreVersions));
+            LoadMoreVersionsCommand.RaiseCanExecuteChanged();
+            OnPropertyChanged(nameof(SelectedVariant));
+            OnPropertyChanged(nameof(SelectionSummary));
+            AddCommand.RaiseCanExecuteChanged();
+            return;
+        }
 
-        var cts = new CancellationTokenSource();
-        _loadCts = cts;
-        _ = LoadVariantsAsync(summary.ExtensionId, cts);
+        // 搜索结果里已带最新版本的包信息，先用它填好界面，完整历史版本等用户点“加载更多”再请求。
+        _variants.AddRange(summary.Variants);
+        _allVersions.AddRange(summary.Variants
+            .Select(v => v.Version)
+            .Distinct()
+            .OrderByDescending(v => v, VersionComparer.Instance));
+
+        _loadCts = new CancellationTokenSource();
+        RefreshVersions();
+        StatusText = "已加载最新版本的包信息；需要历史版本时点“加载更多”或输入版本号。";
     }
 
-    /// <summary>拉取该扩展的全部历史版本 / 全部平台（搜索结果只带最新一版，必须再查一次）。</summary>
-    private async Task LoadVariantsAsync(string extensionId, CancellationTokenSource cts)
+    /// <summary>按需拉取该扩展的全部历史版本 / 全部平台（搜索结果只带最新一版）。</summary>
+    private async Task EnsureAllVersionsAsync()
     {
+        if (_allVersionsLoaded || _loadingAllVersions || SelectedExtension is not { } summary) return;
+
+        var cts = _loadCts;
+        if (cts is null || cts.IsCancellationRequested)
+        {
+            cts = new CancellationTokenSource();
+            _loadCts = cts;
+        }
+
+        var extensionId = summary.ExtensionId;
+
         try
         {
+            _loadingAllVersions = true;
             IsBusy = true;
             StatusText = $"正在加载 {extensionId} 的完整版本列表…";
 
@@ -244,12 +275,11 @@ public sealed class MainWindowViewModel : ObservableObject
                 .Distinct()
                 .OrderByDescending(v => v, VersionComparer.Instance));
 
-            _visibleVersionCount = InitialVersionCount;
+            _allVersionsLoaded = true;
+            _visibleVersionCount = Math.Max(_visibleVersionCount, VersionPageSize);
             RefreshVersions();
 
-            StatusText = _allVersions.Count > InitialVersionCount
-                ? $"已加载 {_allVersions.Count} 个版本、{variants.Count} 个 (版本, 平台) 包；先显示最新 {Versions.Count} 个，可“加载更多”或搜索版本号。"
-                : $"已加载 {_allVersions.Count} 个版本、{variants.Count} 个 (版本, 平台) 包。";
+            StatusText = $"已加载 {_allVersions.Count} 个版本、{variants.Count} 个 (版本, 平台) 包；当前显示 {Versions.Count} 个。";
         }
         catch (OperationCanceledException)
         {
@@ -261,7 +291,9 @@ public sealed class MainWindowViewModel : ObservableObject
         }
         finally
         {
+            _loadingAllVersions = false;
             if (ReferenceEquals(_loadCts, cts)) IsBusy = false;
+            LoadMoreVersionsCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -272,7 +304,7 @@ public sealed class MainWindowViewModel : ObservableObject
         return _allVersions.Where(v => v.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
     }
 
-    /// <summary>按当前过滤条件与展开数量，重建可见版本列表（默认只显示前 5 个）。</summary>
+    /// <summary>按当前过滤条件与展开数量，重建可见版本列表。</summary>
     private void RefreshVersions()
     {
         var previous = SelectedVersion;
@@ -293,8 +325,15 @@ public sealed class MainWindowViewModel : ObservableObject
         LoadMoreVersionsCommand.RaiseCanExecuteChanged();
     }
 
-    private void LoadMoreVersions()
+    private async Task LoadMoreVersionsAsync()
     {
+        // 第一次点“加载更多”才去拉完整版本列表，之后只是把已拿到的版本多展开一页。
+        if (!_allVersionsLoaded)
+        {
+            await EnsureAllVersionsAsync();
+            return;
+        }
+
         _visibleVersionCount += VersionPageSize;
         RefreshVersions();
     }
