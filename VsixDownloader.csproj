@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>VsixDownloader</RootNamespace>
+    <AssemblyName>VsixDownloader</AssemblyName>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <!-- NativeAOT 不支持 SDK 自带的单文件打包，原生库由下面的 EmbedNativeLibraries 目标嵌入，Program.cs 启动时自解压。 -->
+    <SelfContained>true</SelfContained>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
+  </ItemGroup>
+
+  <!-- 把 NuGet 解析出来的原生库（libSkiaSharp / libHarfBuzzSharp / av_libglesv2）作为嵌入资源打进 exe。 -->
+  <Target Name="EmbedNativeLibraries" BeforeTargets="PrepareForBuild" DependsOnTargets="ResolvePackageAssets">
+    <ItemGroup>
+      <EmbeddedResource Include="@(NativeCopyLocalItems)"
+                        Condition="'%(NativeCopyLocalItems.Extension)' == '.dll'"
+                        LogicalName="native/%(NativeCopyLocalItems.Filename)%(NativeCopyLocalItems.Extension)" />
+    </ItemGroup>
+  </Target>
+
+  <!-- 发布目录只留 exe：原生库已嵌入，pdb 不参与发布。 -->
+  <Target Name="DropNativeFilesFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+                             Condition="'%(Extension)' == '.pdb' or
+                                        '%(Filename)' == 'libSkiaSharp' or
+                                        '%(Filename)' == 'libHarfBuzzSharp' or
+                                        '%(Filename)' == 'av_libglesv2'" />
+    </ItemGroup>
+  </Target>
+</Project>
